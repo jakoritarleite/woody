@@ -49,6 +49,7 @@ pub struct PhysicalDevice {
     properties: PhysicalDeviceProperties,
     features: PhysicalDeviceFeatures,
     queue_family_properties: Vec<vk::QueueFamilyProperties>,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
 
 impl PhysicalDevice {
@@ -64,6 +65,8 @@ impl PhysicalDevice {
         let features = unsafe { instance.get_physical_device_features(handle) }.into();
         let queue_family_properties =
             unsafe { instance.get_physical_device_queue_family_properties(handle) };
+        let memory_properties =
+            unsafe { instance.get_physical_device_memory_properties(handle) };
 
         Ok(Self {
             handle,
@@ -71,6 +74,7 @@ impl PhysicalDevice {
             properties,
             features,
             queue_family_properties,
+            memory_properties,
         })
     }
 
@@ -92,6 +96,11 @@ impl PhysicalDevice {
     /// Returns an iterator over the [`PhysicalDevice`] [extension properties](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkQueueFamilyProperties.html).
     pub fn queue_family_properties(&self) -> impl Iterator<Item = vk::QueueFamilyProperties> + '_ {
         self.queue_family_properties.iter().copied()
+    }
+
+    /// Returns the memory properties of this physical device.
+    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+        self.memory_properties
     }
 
     /// Checks whether this physical device supports the specified extensions.

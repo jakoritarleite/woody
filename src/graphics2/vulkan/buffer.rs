@@ -48,6 +48,11 @@ impl<T: Pod> Buffer<T> {
         Ok(buf)
     }
 
+    /// Returns the number of `T` elements this buffer holds.
+    pub fn len(&self) -> u64 {
+        self.size / std::mem::size_of::<T>() as u64
+    }
+
     /// Maps the buffer, writes `data`, then unmaps.
     ///
     /// Buffer must have been created with `HOST_VISIBLE` memory.
