@@ -14,16 +14,21 @@ use thiserror::Error;
 use winit::event_loop::EventLoop;
 use winit::window::Window;
 
+use crate::graphics2::vertex::Vertex;
 use crate::graphics2::vulkan::command_buffer::CommandBufferLevel;
 use crate::graphics2::vulkan::command_buffer::CommandPoolCreateFlags;
 use crate::graphics2::vulkan::device::Device;
 use crate::graphics2::vulkan::device::PhysicalDeviceFeatures;
 use crate::graphics2::vulkan::framebuffer::generate_framebuffers;
 use crate::graphics2::vulkan::instance::Instance;
+use crate::graphics2::vulkan::shader::object::ObjectShader;
 use crate::graphics2::vulkan::sync::FenceCreateFlags;
 use crate::graphics2::RenderArea;
 use crate::graphics2::Rgba;
+use glam::vec3;
+use glam::Mat4;
 
+use self::buffer::Buffer;
 use self::command_buffer::CommandBuffer;
 use self::command_buffer::CommandBufferUsage;
 use self::command_buffer::CommandPool;
@@ -109,6 +114,15 @@ pub(crate) struct VulkanContext {
 
     /// Dynamic viewport used when we resize window.
     viewport: vk::Viewport,
+
+    /// Shader used to draw objects.
+    object_shader: ObjectShader,
+
+    /// Test geometry vertex buffer (device local).
+    object_vertex_buffer: Buffer<Vertex>,
+
+    /// Test geometry index buffer (device local).
+    object_index_buffer: Buffer<u32>,
 }
 
 impl VulkanContext {
@@ -196,6 +210,8 @@ impl VulkanContext {
         let device_extensions = [
             Swapchain::name().as_ptr(),
             c"VK_KHR_separate_depth_stencil_layouts".as_ptr(),
+            #[cfg(target_os = "macos")]
+            c"VK_KHR_portability_subset".as_ptr(),
         ];
 
         log::debug!(
@@ -322,6 +338,55 @@ impl VulkanContext {
 
         let images_in_flight = vec![None; swapchain.images.len()];
 
+        let mem_properties = device.physical_device().memory_properties();
+
+        // TEMPORARY: test geometry, staging -> device local upload.
+        let vertices = [
+            Vertex::new(vec3(0.0, -0.5, 0.0)),
+            Vertex::new(vec3(0.5, 0.5, 0.0)),
+            Vertex::new(vec3(0.0, 0.5, 0.0)),
+            Vertex::new(vec3(0.5, -0.5, 0.0)),
+        ];
+        let indices = [2u32, 1, 0, 1, 3, 0];
+
+        let object_vertex_buffer = Buffer::<Vertex>::new(
+            device.clone(),
+            mem_properties,
+            vertices.len() as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+
+        let object_index_buffer = Buffer::<u32>::new(
+            device.clone(),
+            mem_properties,
+            indices.len() as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+
+        let staging_vertex_buffer = Buffer::from_data(
+            device.clone(),
+            mem_properties,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            &vertices,
+        )?;
+
+        let staging_index_buffer = Buffer::from_data(
+            device.clone(),
+            mem_properties,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            &indices,
+        )?;
+
+        object_vertex_buffer.copy_from(&staging_vertex_buffer, &command_pool, queue)?;
+        object_index_buffer.copy_from(&staging_index_buffer, &command_pool, queue)?;
+
+        drop(staging_vertex_buffer);
+        drop(staging_index_buffer);
+
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -330,6 +395,13 @@ impl VulkanContext {
             min_depth: 0.0,
             max_depth: 1.0,
         };
+
+        let object_shader = ObjectShader::new(
+            device.clone(),
+            mem_properties,
+            &renderpass,
+            swapchain.images.len() as _,
+        )?;
 
         Ok(Self {
             window,
@@ -346,6 +418,9 @@ impl VulkanContext {
             recreate_swapchain: false,
             renderpass,
             framebuffers,
+            object_shader,
+            object_vertex_buffer,
+            object_index_buffer,
             command_pool,
             graphics_command_buffers,
             image_available_semaphores,
@@ -499,6 +574,64 @@ impl VulkanContext {
 
         Ok(())
     }
+
+    /// Updates the global (per-frame) state: binds the object pipeline and
+    /// uploads the global uniforms for the current swapchain image.
+    ///
+    /// Must be called between [`Self::begin_frame`] and [`Self::end_frame`].
+    pub(crate) fn update_global_state(
+        &mut self,
+        projection: Mat4,
+        view: Mat4,
+    ) -> Result<(), Error> {
+        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
+
+        self.object_shader.bind(command_buffer);
+
+        let global_uniform_object = self.object_shader.global_uniform_object_mut();
+        global_uniform_object.projection = projection;
+        global_uniform_object.view = view;
+
+        // Safe to write here: begin_frame already waited on the in-flight
+        // fence, so the buffer is not in use by the device.
+        self.object_shader
+            .update_global_state(self.image_index, command_buffer)
+    }
+
+    /// Records the object draw: model push constant + vertex/index binding +
+    /// indexed draw.
+    ///
+    /// Must be called after [`Self::update_global_state`] in the same frame.
+    pub(crate) fn update_object(&mut self, model: Mat4) -> Result<(), Error> {
+        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
+
+        self.object_shader.update_state(model, command_buffer);
+
+        unsafe {
+            self.device.cmd_bind_vertex_buffers(
+                command_buffer.handle,
+                0,
+                &[self.object_vertex_buffer.handle],
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                command_buffer.handle,
+                self.object_index_buffer.handle,
+                0,
+                vk::IndexType::UINT32,
+            );
+            self.device.cmd_draw_indexed(
+                command_buffer.handle,
+                self.object_index_buffer.len() as u32,
+                1,
+                0,
+                0,
+                0,
+            );
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -570,9 +703,8 @@ impl Drop for VulkanContext {
             let _ = self.device.device_wait_idle();
         }
 
-        for fence in self.in_flight_fences.iter() {
-            unsafe { self.device.destroy_fence(fence.handle, None) };
-        }
+        // Fences and the device itself are destroyed by their own `Drop`
+        // impls once every Arc<Device> clone is released.
 
         for semaphore in self.queue_complete_semaphores.iter() {
             unsafe { self.device.destroy_semaphore(*semaphore, None) };
@@ -623,8 +755,6 @@ impl Drop for VulkanContext {
             #[cfg(debug_assertions)]
             self._debug_loader
                 .destroy_debug_utils_messenger(self._debug_messenger, None);
-
-            self.device.destroy_device(None);
         }
     }
 }
