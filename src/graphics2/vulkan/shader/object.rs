@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ash::vk;
 use glam::Mat4;
 
+use crate::graphics2::vertex::Vertex;
 use crate::graphics2::vulkan::buffer::Buffer;
 use crate::graphics2::vulkan::command_buffer::CommandBuffer;
 use crate::graphics2::vulkan::device::Device;
@@ -55,18 +56,8 @@ impl ObjectShader {
         let global_descriptor_set_layout =
             unsafe { device.create_descriptor_set_layout(&layout_create_info, None)? };
 
-        // Vertex layout: single binding of `position: Vec3`.
-        let vertex_binding_description = vk::VertexInputBindingDescription::builder()
-            .binding(0)
-            .stride(std::mem::size_of::<glam::Vec3>() as u32)
-            .input_rate(vk::VertexInputRate::VERTEX)
-            .build();
-        let vertex_attribute_descriptions = [vk::VertexInputAttributeDescription::builder()
-            .binding(0)
-            .location(0)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(0)
-            .build()];
+        let vertex_binding_description = Vertex::binding_description();
+        let vertex_attribute_descriptions = Vertex::attribute_descriptions();
 
         let set_layouts = [global_descriptor_set_layout];
         let pipeline = Pipeline::new(

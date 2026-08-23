@@ -1,6 +1,7 @@
 use winit::dpi::PhysicalSize;
 
 pub mod renderer;
+pub mod vertex;
 pub mod vulkan;
 
 #[derive(Debug, Clone, Copy)]
