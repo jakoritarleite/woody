@@ -11,6 +11,15 @@ pub mod object;
 pub struct ShaderModule {
     handle: vk::ShaderModule,
     create_info: vk::ShaderModuleCreateInfo,
+    device: Arc<Device>,
+}
+
+impl Drop for ShaderModule {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_shader_module(self.handle, None);
+        }
+    }
 }
 
 impl ShaderModule {
@@ -23,6 +32,7 @@ impl ShaderModule {
         Ok(Self {
             handle,
             create_info,
+            device,
         })
     }
 }

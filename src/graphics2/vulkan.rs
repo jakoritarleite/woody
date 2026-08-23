@@ -456,10 +456,6 @@ impl VulkanContext {
             *self.renderpass.render_area_mut() = self.window.inner_size().into();
 
             log::trace!("Recreating framebuffers");
-            for framebuffer in self.framebuffers.iter() {
-                unsafe { self.device.destroy_framebuffer(framebuffer.handle, None) };
-            }
-
             self.framebuffers =
                 generate_framebuffers(&self.device, &self.renderpass, &self.swapchain)?;
 
@@ -657,6 +653,9 @@ See https://www.khronos.org/registry/vulkan/specs/1.3-extensions/man/html/VkResu
 
     #[error("The current frame is not presentable, and so it must be skipped.")]
     Unpresentable,
+
+    #[error("Unsupported image layout transition from {0:?} to {1:?}")]
+    UnsupportedLayoutTransition(vk::ImageLayout, vk::ImageLayout),
 }
 
 unsafe extern "system" fn vk_debug_callback(
@@ -715,43 +714,6 @@ impl Drop for VulkanContext {
         }
 
         unsafe {
-            self.device
-                .destroy_command_pool(self.command_pool.handle, None)
-        };
-
-        for framebuffer in self.framebuffers.iter() {
-            unsafe {
-                self.device.destroy_framebuffer(framebuffer.handle, None);
-            };
-        }
-
-        unsafe {
-            self.device
-                .destroy_render_pass(self.renderpass.handle, None);
-
-            self.device
-                .free_memory(self.swapchain.depth_attachment.memory, None);
-
-            self.device
-                .destroy_image_view(self.swapchain.depth_attachment.view, None);
-
-            self.device
-                .destroy_image(self.swapchain.depth_attachment.image, None);
-        }
-
-        for swapchain_image_view in self.swapchain.image_views.iter() {
-            unsafe {
-                self.device.destroy_image_view(*swapchain_image_view, None);
-            }
-        }
-
-        unsafe {
-            self.swapchain
-                .handle
-                .destroy_swapchain(self.swapchain.khr, None);
-
-            self.surface.destroy_surface(self.surface_khr, None);
-
             #[cfg(debug_assertions)]
             self._debug_loader
                 .destroy_debug_utils_messenger(self._debug_messenger, None);

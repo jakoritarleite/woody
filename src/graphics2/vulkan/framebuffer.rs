@@ -1,6 +1,8 @@
-use ash::vk;
-use ash::Device;
+use std::sync::Arc;
 
+use ash::vk;
+
+use super::device::Device;
 use super::renderpass::RenderPass;
 use super::swapchain::SwapchainContext;
 use super::Error;
@@ -8,12 +10,21 @@ use super::Error;
 /// Vulkan abstraction to Framebuffer.
 pub struct Framebuffer {
     pub handle: vk::Framebuffer,
+    device: Arc<Device>,
+}
+
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_framebuffer(self.handle, None);
+        }
+    }
 }
 
 impl Framebuffer {
     /// Creates a new instance of [`Framebuffer`].
     pub fn new(
-        device: &Device,
+        device: Arc<Device>,
         renderpass: &RenderPass,
         extent: [u32; 2],
         attachments: &[vk::ImageView],
@@ -29,12 +40,13 @@ impl Framebuffer {
 
         Ok(Self {
             handle: framebuffer,
+            device,
         })
     }
 }
 
 pub fn generate_framebuffers(
-    device: &Device,
+    device: &Arc<Device>,
     renderpass: &RenderPass,
     swapchain: &SwapchainContext,
 ) -> Result<Vec<Framebuffer>, Error> {
@@ -48,7 +60,7 @@ pub fn generate_framebuffers(
         .iter()
         .map(|image_view| {
             Framebuffer::new(
-                device,
+                device.clone(),
                 renderpass,
                 [swapchain.extent.width, swapchain.extent.height],
                 &[*image_view, swapchain.depth_attachment.view],

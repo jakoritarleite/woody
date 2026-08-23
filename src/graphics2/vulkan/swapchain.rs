@@ -4,7 +4,6 @@ use ash::extensions::khr;
 use ash::vk;
 
 use super::device::Device;
-use super::device::PhysicalDevice;
 use super::image::Image;
 use super::image::ImageCreateInfo;
 use super::instance::Instance;
@@ -165,7 +164,7 @@ impl SwapchainContext {
 
         let depth_attachment = Image::new(
             &instance,
-            &device,
+            device.clone(),
             ImageCreateInfo {
                 image_type: vk::ImageType::TYPE_2D,
                 format: depth_format,
@@ -201,16 +200,14 @@ impl SwapchainContext {
         unsafe {
             self._device.device_wait_idle()?;
 
-            self._device.free_memory(self.depth_attachment.memory, None);
-            self._device
-                .destroy_image_view(self.depth_attachment.view, None);
-            self._device
-                .destroy_image(self.depth_attachment.image, None);
-
-            for image_view in self.image_views.iter() {
-                self._device.destroy_image_view(*image_view, None);
+            // A surface can only back one swapchain at a time
+            // (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR otherwise), so the old one must
+            // be destroyed *before* creating its replacement. Drop-on-reassign
+            // below is too late for this.
+            for image_view in self.image_views.drain(..) {
+                self._device.destroy_image_view(image_view, None);
             }
-
+            self.images.clear();
             self.handle.destroy_swapchain(self.khr, None);
         }
 
@@ -271,7 +268,7 @@ impl SwapchainContext {
 
         let depth_attachment = Image::new(
             &self._instance,
-            &self._device,
+            self._device.clone(),
             ImageCreateInfo {
                 image_type: vk::ImageType::TYPE_2D,
                 format: self.depth_format,
@@ -346,6 +343,20 @@ impl SwapchainContext {
     /// Returns the swapchain image format.
     pub fn image_format(&self) -> vk::Format {
         self.create_info.image_format
+    }
+}
+
+impl Drop for SwapchainContext {
+    fn drop(&mut self) {
+        unsafe {
+            for image_view in self.image_views.iter() {
+                self._device.destroy_image_view(*image_view, None);
+            }
+
+            self.handle.destroy_swapchain(self.khr, None);
+            self._surface.destroy_surface(self._surface_khr, None);
+        }
+        // depth_attachment (Image) is dropped by its own `Drop`.
     }
 }
 

@@ -164,6 +164,14 @@ impl CommandPool {
     }
 }
 
+impl Drop for CommandPool {
+    fn drop(&mut self) {
+        unsafe {
+            self._device.destroy_command_pool(self.handle, None);
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum CommandPoolCreateFlags {

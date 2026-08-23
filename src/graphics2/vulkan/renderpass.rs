@@ -138,3 +138,11 @@ impl RenderPass {
         &mut self.render_area
     }
 }
+
+impl Drop for RenderPass {
+    fn drop(&mut self) {
+        unsafe {
+            self._device.destroy_render_pass(self.handle, None);
+        }
+    }
+}

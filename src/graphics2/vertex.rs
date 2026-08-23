@@ -2,6 +2,7 @@ use ash::vk;
 use bytemuck::Pod;
 use bytemuck::Zeroable;
 use glam::Vec3;
+use std::ops::Mul;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Zeroable, Pod)]
@@ -31,5 +32,33 @@ impl Vertex {
             .format(vk::Format::R32G32B32_SFLOAT)
             .offset(0)
             .build()]
+    }
+}
+
+impl Mul<f32> for Vertex {
+    type Output = Vertex;
+
+    fn mul(self, rhs: f32) -> Self::Output {
+        Vertex { position: self.position * rhs }
+    }
+}
+
+impl Mul<u32> for Vertex {
+    type Output = Vertex;
+
+    fn mul(self, rhs: u32) -> Self::Output {
+        Vertex { position: self.position * rhs as f32 }
+    }
+}
+
+impl From<[f32; 3]> for Vertex {
+    fn from(value: [f32; 3]) -> Self {
+        Vertex { position: value.into() }
+    }
+}
+
+impl From<&[f32; 3]> for Vertex {
+    fn from(value: &[f32; 3]) -> Self {
+        Vertex { position: (*value).into() }
     }
 }
