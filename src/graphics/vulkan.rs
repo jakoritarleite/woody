@@ -384,9 +384,6 @@ impl VulkanContext {
         object_vertex_buffer.copy_from(&staging_vertex_buffer, &command_pool, queue)?;
         object_index_buffer.copy_from(&staging_index_buffer, &command_pool, queue)?;
 
-        drop(staging_vertex_buffer);
-        drop(staging_index_buffer);
-
         let viewport = vk::Viewport {
             x: 0.0,
             y: 0.0,
