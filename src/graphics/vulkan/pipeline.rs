@@ -1,168 +1,145 @@
 use std::sync::Arc;
 
+use ash::vk;
 use glam::Mat4;
-use log::debug;
-use vulkano::descriptor_set::layout::DescriptorSetLayout;
-use vulkano::device::Device;
-use vulkano::image::SampleCount;
-use vulkano::pipeline::graphics::color_blend::AttachmentBlend;
-use vulkano::pipeline::graphics::color_blend::BlendFactor;
-use vulkano::pipeline::graphics::color_blend::BlendOp;
-use vulkano::pipeline::graphics::color_blend::ColorBlendAttachmentState;
-use vulkano::pipeline::graphics::color_blend::ColorBlendState;
-use vulkano::pipeline::graphics::color_blend::ColorComponents;
-use vulkano::pipeline::graphics::depth_stencil::CompareOp;
-use vulkano::pipeline::graphics::depth_stencil::DepthState;
-use vulkano::pipeline::graphics::depth_stencil::DepthStencilState;
-use vulkano::pipeline::graphics::input_assembly::InputAssemblyState;
-use vulkano::pipeline::graphics::input_assembly::PrimitiveTopology;
-use vulkano::pipeline::graphics::multisample::MultisampleState;
-use vulkano::pipeline::graphics::rasterization::CullMode;
-use vulkano::pipeline::graphics::rasterization::FrontFace;
-use vulkano::pipeline::graphics::rasterization::PolygonMode;
-use vulkano::pipeline::graphics::rasterization::RasterizationState;
-use vulkano::pipeline::graphics::vertex_input::VertexInputAttributeDescription;
-use vulkano::pipeline::graphics::vertex_input::VertexInputState;
-use vulkano::pipeline::graphics::viewport::ViewportState;
-use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
-use vulkano::pipeline::layout::PipelineLayoutCreateInfo;
-use vulkano::pipeline::layout::PushConstantRange;
-use vulkano::pipeline::DynamicState;
-use vulkano::pipeline::GraphicsPipeline;
-use vulkano::pipeline::PipelineLayout;
-use vulkano::pipeline::PipelineShaderStageCreateInfo;
-use vulkano::render_pass::Subpass;
-use vulkano::shader::ShaderStages;
-
-use crate::graphics::vertex::Vertex;
-use crate::graphics::GraphicsError;
 
 use super::command_buffer::CommandBuffer;
+use super::device::Device;
 use super::renderpass::RenderPass;
+use super::Error;
 
+/// Abstraction of the Vulkan graphics pipeline.
 pub struct Pipeline {
-    handle: Arc<GraphicsPipeline>,
-    pub layout: Arc<PipelineLayout>,
+    pub handle: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    _device: Arc<Device>,
 }
 
 impl Pipeline {
+    /// Creates a new instance of [`Pipeline`].
     pub fn new(
         device: Arc<Device>,
         render_pass: &RenderPass,
-        vertex_input_attribute_descriptions: Vec<(u32, VertexInputAttributeDescription)>,
-        descriptor_set_layouts: Vec<Arc<DescriptorSetLayout>>,
-        stages: Vec<PipelineShaderStageCreateInfo>,
+        vertex_binding_description: vk::VertexInputBindingDescription,
+        vertex_attribute_descriptions: &[vk::VertexInputAttributeDescription],
+        set_layouts: &[vk::DescriptorSetLayout],
+        stages: &[vk::PipelineShaderStageCreateInfo],
         is_wireframe: bool,
-    ) -> Result<Self, GraphicsError> {
-        let viewport_state = ViewportState::default();
-
+    ) -> Result<Self, Error> {
         let polygon_mode = if is_wireframe {
-            PolygonMode::Line
+            vk::PolygonMode::LINE
         } else {
-            PolygonMode::Fill
+            vk::PolygonMode::FILL
         };
 
-        let rasterizer_state = RasterizationState {
-            polygon_mode,
-            line_width: 1.0,
-            cull_mode: CullMode::Back,
-            front_face: FrontFace::CounterClockwise,
-            ..Default::default()
-        };
+        let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::builder()
+            .vertex_binding_descriptions(std::slice::from_ref(&vertex_binding_description))
+            .vertex_attribute_descriptions(vertex_attribute_descriptions);
 
-        let multisample_state = MultisampleState {
-            rasterization_samples: SampleCount::Sample1,
-            sample_shading: Some(1.0),
-            ..Default::default()
-        };
+        let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::builder()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
 
-        let depth_stencil_state = DepthStencilState {
-            depth: Some(DepthState {
-                write_enable: true,
-                compare_op: CompareOp::Less,
-            }),
-            ..Default::default()
-        };
+        // Viewport and scissor are dynamic states, recorded at draw time.
+        let viewport_state = vk::PipelineViewportStateCreateInfo::builder()
+            .viewport_count(1)
+            .scissor_count(1);
 
-        let color_blend_attachment_state = ColorBlendAttachmentState {
-            blend: Some(AttachmentBlend {
-                src_color_blend_factor: BlendFactor::SrcAlpha,
-                dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
-                color_blend_op: BlendOp::Add,
-                src_alpha_blend_factor: BlendFactor::SrcAlpha,
-                dst_alpha_blend_factor: BlendFactor::OneMinusSrcAlpha,
-                alpha_blend_op: BlendOp::Add,
-            }),
-            color_write_mask: ColorComponents::all(),
-            color_write_enable: true,
-        };
+        let rasterization_state = vk::PipelineRasterizationStateCreateInfo::builder()
+            .polygon_mode(polygon_mode)
+            .line_width(1.0)
+            .cull_mode(vk::CullModeFlags::BACK)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
 
-        let color_blend_state = ColorBlendState {
-            logic_op: None,
-            attachments: vec![color_blend_attachment_state],
-            ..Default::default()
-        };
+        let multisample_state = vk::PipelineMultisampleStateCreateInfo::builder()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .sample_shading_enable(true)
+            .min_sample_shading(1.0);
 
-        let (vertex_binding, vertex_description) = Vertex::binding_description();
-        let vertex_input_state = VertexInputState::new()
-            .binding(vertex_binding, vertex_description)
-            .attributes(vertex_input_attribute_descriptions);
+        let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::builder()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::LESS);
 
-        let input_assembly_state = InputAssemblyState {
-            topology: PrimitiveTopology::TriangleList,
-            ..Default::default()
-        };
+        let color_blend_attachment_state = vk::PipelineColorBlendAttachmentState::builder()
+            .color_write_mask(
+                vk::ColorComponentFlags::R
+                    | vk::ColorComponentFlags::G
+                    | vk::ColorComponentFlags::B
+                    | vk::ColorComponentFlags::A,
+            )
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD);
 
-        #[allow(dead_code)]
-        struct PushConstant {
-            model: Mat4,
+        let color_blend_state = vk::PipelineColorBlendStateCreateInfo::builder()
+            .logic_op_enable(false)
+            .attachments(std::slice::from_ref(&color_blend_attachment_state));
+
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::builder().dynamic_states(&dynamic_states);
+
+        let push_constant_range = vk::PushConstantRange::builder()
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .offset(0)
+            .size(std::mem::size_of::<Mat4>() as u32);
+
+        let layout_create_info = vk::PipelineLayoutCreateInfo::builder()
+            .set_layouts(set_layouts)
+            .push_constant_ranges(std::slice::from_ref(&push_constant_range));
+
+        log::debug!("Creating pipeline layout");
+        let layout = unsafe { device.create_pipeline_layout(&layout_create_info, None)? };
+
+        let create_info = vk::GraphicsPipelineCreateInfo::builder()
+            .stages(stages)
+            .vertex_input_state(&vertex_input_state)
+            .input_assembly_state(&input_assembly_state)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization_state)
+            .multisample_state(&multisample_state)
+            .depth_stencil_state(&depth_stencil_state)
+            .color_blend_state(&color_blend_state)
+            .dynamic_state(&dynamic_state)
+            .layout(layout)
+            .render_pass(render_pass.handle)
+            .subpass(0)
+            .build();
+
+        log::debug!("Creating graphics pipeline");
+        let handle = unsafe {
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &[create_info], None)
         }
-
-        let push_constant = PushConstantRange {
-            stages: ShaderStages::VERTEX,
-            offset: 0,
-            size: std::mem::size_of::<PushConstant>() as u32,
-        };
-
-        let pipeline_layout = PipelineLayout::new(
-            device.clone(),
-            PipelineLayoutCreateInfo {
-                set_layouts: descriptor_set_layouts,
-                push_constant_ranges: vec![push_constant],
-                ..Default::default()
-            },
-        )?;
-
-        let pipeline = GraphicsPipeline::new(
-            device,
-            None,
-            GraphicsPipelineCreateInfo {
-                stages: stages.into(),
-                vertex_input_state: Some(vertex_input_state),
-                input_assembly_state: Some(input_assembly_state),
-                viewport_state: Some(viewport_state),
-                rasterization_state: Some(rasterizer_state),
-                multisample_state: Some(multisample_state),
-                depth_stencil_state: Some(depth_stencil_state),
-                color_blend_state: Some(color_blend_state),
-                dynamic_state: [DynamicState::Viewport].into_iter().collect(),
-                subpass: Subpass::from(render_pass.handle(), 0).map(|subpass| subpass.into()),
-                ..GraphicsPipelineCreateInfo::layout(pipeline_layout.clone())
-            },
-        )?;
-
-        debug!("Graphics pipeline created");
+        .map_err(|(_, result)| result)?[0];
 
         Ok(Self {
-            handle: pipeline,
-            layout: pipeline_layout,
+            handle,
+            layout,
+            _device: device,
         })
     }
 
-    pub fn bind(&self, command_buffer: &mut CommandBuffer) -> Result<(), GraphicsError> {
-        command_buffer
-            .handle_mut()?
-            .bind_pipeline_graphics(self.handle.clone())?;
-        Ok(())
+    /// Binds this pipeline as the current graphics pipeline.
+    pub fn bind(&self, command_buffer: &CommandBuffer) {
+        unsafe {
+            self._device.cmd_bind_pipeline(
+                command_buffer.handle,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.handle,
+            );
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self._device.destroy_pipeline(self.handle, None);
+            self._device.destroy_pipeline_layout(self.layout, None);
+        }
     }
 }

@@ -6,7 +6,6 @@ pub mod camera;
 pub mod ecs;
 pub mod event;
 pub mod graphics;
-pub mod graphics2;
 pub mod input;
 mod systems;
 

@@ -28,10 +28,7 @@ pub struct GameState {
 pub struct App {
     pub world: World,
     pub systems: Systems,
-    #[cfg(not(feature = "graphics2"))]
     renderer: crate::graphics::renderer::Renderer,
-    #[cfg(feature = "graphics2")]
-    renderer: crate::graphics2::renderer::Renderer,
     state: GameState,
     clock: Clock,
 }
@@ -49,12 +46,8 @@ impl App {
 
         let event_loop = EventLoop::new()?;
         let systems = Systems::default();
-        #[cfg(not(feature = "graphics2"))]
-        let renderer = crate::graphics::renderer::Renderer::new(&event_loop)
-            .expect("creating renderer frontend");
-        #[cfg(feature = "graphics2")]
-        let renderer = crate::graphics2::renderer::Renderer::new(&event_loop)
-            .expect("creating renderer frontend");
+        let renderer =
+            crate::graphics::renderer::Renderer::new(&event_loop).expect("creating renderer frontend");
         let state = GameState {
             delta_time: 0.0,
             last_time: 0.0,
@@ -87,10 +80,6 @@ impl App {
 
             match event {
                 Event::AboutToWait => {
-                    #[cfg(not(feature = "graphics2"))]
-                    self.renderer.window.request_redraw();
-
-                    #[cfg(feature = "graphics2")]
                     self.renderer.window.request_redraw();
                 }
                 Event::WindowEvent { event, .. } => match event {
@@ -104,14 +93,9 @@ impl App {
                         self.systems.fire(&mut self.world, self.state, UpdateEvent);
 
                         if let Some(cam) = self.world.query::<&Camera>().iter().next() {
-                            #[cfg(not(feature = "graphics2"))]
                             self.renderer.set_view(cam.view())
                         };
 
-                        #[cfg(not(feature = "graphics2"))]
-                        self.renderer.draw_frame().unwrap();
-
-                        #[cfg(feature = "graphics2")]
                         self.renderer.draw_frame().unwrap();
 
                         let _frame_elapsed_time = frame_start_time.elapsed().as_secs_f64();
@@ -130,10 +114,6 @@ impl App {
                             minimized = true;
                         } else {
                             minimized = false;
-                            #[cfg(not(feature = "graphics2"))]
-                            self.renderer.resize().unwrap();
-
-                            #[cfg(feature = "graphics2")]
                             self.renderer.resize();
                         }
                     }

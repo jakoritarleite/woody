@@ -110,17 +110,17 @@ pub(super) fn reflect(words: &[u32], input_paths: Vec<String>) -> Result<TokenSt
         #[allow(unsafe_code)]
         #[inline]
         pub fn #load_name(
-            device: ::std::sync::Arc<::woody::graphics2::vulkan::device::Device>,
+            device: ::std::sync::Arc<::woody::graphics::vulkan::device::Device>,
         ) -> ::std::result::Result<
-            ::woody::graphics2::vulkan::shader::ShaderModule,
-            ::woody::graphics2::vulkan::Error,
+            ::woody::graphics::vulkan::shader::ShaderModule,
+            ::woody::graphics::vulkan::Error,
         > {
             let _bytes = ( #( #include_bytes ),* );
 
             static WORDS: &[u32] = &[ #( #words ),* ];
 
             unsafe {
-                ::woody::graphics2::vulkan::shader::ShaderModule::new(device, ::ash::vk::ShaderModuleCreateInfo::builder().code(&WORDS).build())
+                ::woody::graphics::vulkan::shader::ShaderModule::new(device, ::ash::vk::ShaderModuleCreateInfo::builder().code(&WORDS).build())
             }
         }
     };

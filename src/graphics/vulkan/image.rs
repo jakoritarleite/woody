@@ -1,236 +1,215 @@
 use std::sync::Arc;
 
-use log::info;
-use vulkano::command_buffer::sys::RawRecordingCommandBuffer;
-use vulkano::command_buffer::BufferImageCopy;
-use vulkano::command_buffer::CopyBufferToImageInfo;
-use vulkano::command_buffer::CopyImageInfo;
-use vulkano::command_buffer::ImageBlit;
-use vulkano::command_buffer::ImageCopy;
-use vulkano::command_buffer::ResolveImageInfo;
-use vulkano::device::Queue;
-use vulkano::format::Format;
-use vulkano::image::view::ImageView as vkImageView;
-use vulkano::image::view::ImageViewCreateInfo;
-use vulkano::image::view::ImageViewType;
-use vulkano::image::Image as vkImage;
-use vulkano::image::ImageAspects;
-use vulkano::image::ImageCreateInfo as vkImageCreateInfo;
-use vulkano::image::ImageLayout;
-use vulkano::image::ImageSubresourceLayers;
-use vulkano::image::ImageSubresourceRange;
-use vulkano::image::ImageTiling;
-use vulkano::image::ImageType;
-use vulkano::image::ImageUsage;
-use vulkano::image::SampleCount;
-use vulkano::memory::allocator::StandardMemoryAllocator;
-use vulkano::sync::AccessFlags;
-use vulkano::sync::ImageMemoryBarrier;
-use vulkano::sync::PipelineStage;
-use vulkano::sync::PipelineStages;
-use vulkano::sync::QueueFamilyOwnershipTransfer;
-use vulkano::sync::Sharing;
-
-use crate::graphics::GraphicsError;
+use ash::vk;
+use ash::vk::Extent3D;
 
 use super::buffer::Buffer;
 use super::command_buffer::CommandBuffer;
+use super::device::Device;
+use super::instance::Instance;
+use super::Error;
 
-/// Abstraction of the Vulkan Image and Image view.
-#[derive(Debug)]
-pub(super) struct Image {
-    pub handle: Arc<vkImage>,
-    pub view: Arc<vkImageView>,
+/// Abstraction for the Vulkan Image and ImageView.
+pub struct Image {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub format: vk::Format,
+    pub tiling: vk::ImageTiling,
+    pub usage: vk::ImageUsageFlags,
+    pub aspect_mask: vk::ImageAspectFlags,
+    pub extent: Extent3D,
+    pub(super) memory: vk::DeviceMemory,
+    device: Arc<Device>,
 }
 
-pub(super) struct ImageCreateInfo {
-    pub image_type: ImageType,
-    pub format: Format,
-    pub tiling: ImageTiling,
-    pub usage: ImageUsage,
-    pub stencil_usage: Option<ImageUsage>,
-    pub view_aspects: ImageAspects,
-    pub dimensions: [u32; 2],
+pub struct ImageCreateInfo {
+    pub image_type: vk::ImageType,
+    pub format: vk::Format,
+    pub tiling: vk::ImageTiling,
+    pub usage: vk::ImageUsageFlags,
+    pub aspect_mask: vk::ImageAspectFlags,
+    pub extent: Extent3D,
 }
 
 impl Image {
     /// Creates a new instance of [`Image`].
-    pub(super) fn new(
-        memory_allocator: Arc<StandardMemoryAllocator>,
-        ImageCreateInfo {
+    pub fn new(
+        instance: &Instance,
+        device: Arc<Device>,
+        create_info: ImageCreateInfo,
+    ) -> Result<Self, Error> {
+        let ImageCreateInfo {
             image_type,
             format,
             tiling,
             usage,
-            stencil_usage,
-            view_aspects,
-            dimensions,
-        }: ImageCreateInfo,
-    ) -> Result<Self, GraphicsError> {
-        let image = Self::create_image(
-            memory_allocator,
-            image_type,
-            format,
-            tiling,
-            usage,
-            stencil_usage,
-            dimensions,
-        )?;
-        // TODO: make creating the view configurable ??
-        let view = Self::create_image_view(image.clone(), format, view_aspects, usage)?;
+            aspect_mask,
+            extent,
+        } = create_info;
+
+        let image_create_info = vk::ImageCreateInfo::builder()
+            .image_type(image_type)
+            .format(format)
+            .extent(extent)
+            .array_layers(1)
+            .mip_levels(1)
+            .tiling(tiling)
+            .usage(usage)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let image = unsafe { device.create_image(&image_create_info, None)? };
+
+        let device_memory_properties = unsafe {
+            instance.get_physical_device_memory_properties(device.physical_device().handle)
+        };
+        let image_memory_requirements = unsafe { device.get_image_memory_requirements(image) };
+
+        let memory_type_index = device_memory_properties.memory_types
+            [..device_memory_properties.memory_type_count as _]
+            .iter()
+            .enumerate()
+            .find(|(index, memory_type)| {
+                (1 << index) & image_memory_requirements.memory_type_bits != 0
+                    && memory_type.property_flags & vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        == vk::MemoryPropertyFlags::DEVICE_LOCAL
+            })
+            .map(|(index, _)| index)
+            .ok_or(Error::NoSuitableMemoryIndex)?;
+
+        let allocate_memory_info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(image_memory_requirements.size)
+            .memory_type_index(memory_type_index as u32);
+
+        let image_memory = unsafe { device.allocate_memory(&allocate_memory_info, None)? };
+
+        unsafe { device.bind_image_memory(image, image_memory, 0)? };
+
+        let image_view_create_info = vk::ImageViewCreateInfo::builder()
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+
+        let view = unsafe { device.create_image_view(&image_view_create_info, None)? };
 
         Ok(Self {
-            handle: image,
+            image,
             view,
+            format,
+            tiling,
+            usage,
+            aspect_mask,
+            extent,
+            memory: image_memory,
+            device,
         })
     }
 
-    /// Creates a configurable [vkImage](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkImage.html).
-    pub(super) fn create_image(
-        memory_allocator: Arc<StandardMemoryAllocator>,
-        image_type: ImageType,
-        format: Format,
-        tiling: ImageTiling,
-        usage: ImageUsage,
-        stencil_usage: Option<ImageUsage>,
-        dimensions: [u32; 2],
-    ) -> Result<Arc<vkImage>, GraphicsError> {
-        // TODO:
-        // - extent:        support configurable depth.
-        // - array_layers:  support configurable number of layers in the image.
-        // - mip_levels:    support configurable mip mapping.
-        // - samples:       support configurable sample count.
-        // - sharing:       support configurable sharing mode.
-        let info = vkImageCreateInfo {
-            image_type,
-            format,
-            extent: [dimensions[0], dimensions[1], 1],
-            array_layers: 1,
-            mip_levels: 4,
-            tiling,
-            usage,
-            samples: SampleCount::Sample1,
-            sharing: Sharing::Exclusive,
-            initial_layout: ImageLayout::Undefined,
-            stencil_usage,
-            ..Default::default()
-        };
-
-        let image = vkImage::new(memory_allocator.clone(), info, Default::default())?;
-
-        Ok(image)
-    }
-
-    /// Creates a configurable [vkImageview](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkImageView.html).
-    pub(super) fn create_image_view(
-        image: Arc<vkImage>,
-        format: Format,
-        aspects: ImageAspects,
-        usage: ImageUsage,
-    ) -> Result<Arc<vkImageView>, GraphicsError> {
-        info!(
-            "Creating image view with format ({:?}) and aspects ({:?})",
-            format, aspects
-        );
-
-        let info = ImageViewCreateInfo {
-            view_type: ImageViewType::Dim2d,
-            format,
-            subresource_range: ImageSubresourceRange {
-                aspects,
-                mip_levels: 0..1,
-                array_layers: 0..1,
-            },
-            usage,
-            ..Default::default()
-        };
-
-        let view = vkImageView::new(image, info)?;
-
-        Ok(view)
-    }
-
-    pub(super) fn _transition_layout(
-        &mut self,
-        queue: Arc<Queue>,
-        _command_buffer: &mut CommandBuffer,
-        old_layout: ImageLayout,
-        new_layout: ImageLayout,
-    ) -> Result<(), GraphicsError> {
+    /// Records an image layout transition into `command_buffer`.
+    ///
+    /// Only supports the transitions needed for texture uploads:
+    /// `UNDEFINED -> TRANSFER_DST_OPTIMAL` and `TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL`.
+    pub fn record_transition_layout(
+        &self,
+        command_buffer: &CommandBuffer,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+    ) -> Result<(), Error> {
         let (src_stage, src_access, dst_stage, dst_access) = match (old_layout, new_layout) {
-            // Don't care about the old layout
-            // transition to optimal layout (for the underlying implementation).
-            (ImageLayout::Undefined, ImageLayout::TransferDstOptimal) => (
-                PipelineStage::TopOfPipe,
-                AccessFlags::empty(),
-                PipelineStage::AllTransfer,
-                AccessFlags::TRANSFER_WRITE,
+            (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) => (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
             ),
-
-            (ImageLayout::TransferDstOptimal, ImageLayout::ShaderReadOnlyOptimal) => (
-                PipelineStage::AllTransfer,
-                AccessFlags::TRANSFER_WRITE,
-                PipelineStage::FragmentShader,
-                AccessFlags::SHADER_READ,
+            (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) => (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
             ),
-
-            _ => return Err(GraphicsError::LayoutTransition(old_layout, new_layout)),
+            _ => return Err(Error::UnsupportedLayoutTransition(old_layout, new_layout)),
         };
 
-        let _barrier = ImageMemoryBarrier {
-            src_stages: PipelineStages::from(src_stage),
-            src_access,
-            dst_stages: PipelineStages::from(dst_stage),
-            dst_access,
-            old_layout,
-            new_layout,
-            queue_family_ownership_transfer: Some(
-                QueueFamilyOwnershipTransfer::ExclusiveBetweenLocal {
-                    src_index: queue.queue_family_index(),
-                    dst_index: queue.queue_family_index(),
-                },
-            ),
-            subresource_range: ImageSubresourceRange {
-                aspects: ImageAspects::COLOR,
-                mip_levels: 0..1,
-                array_layers: 0..1,
-            },
-            ..ImageMemoryBarrier::image(self.handle.clone())
-        };
+        let barrier = vk::ImageMemoryBarrier::builder()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: self.aspect_mask,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
 
-        // TODO: how to use vkCmdPipelineBarrier
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                command_buffer.handle,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                std::slice::from_ref(&barrier),
+            );
+        }
 
         Ok(())
     }
 
-    pub(super) fn copy_from_buffer(
-        &mut self,
-        // command_buffer_allocator: Arc<StandardMemoryAllocator>,
-        command_buffer: &mut CommandBuffer,
-        buffer: Buffer<u8>,
-    ) -> Result<(), GraphicsError> {
-        let region = BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: ImageSubresourceLayers {
-                aspects: ImageAspects::COLOR,
-                mip_level: 0,
-                array_layers: 0..1,
-            },
-            image_offset: [0; 3],
-            image_extent: self.handle.extent(),
-            ..Default::default()
-        };
+    /// Records a copy of `buffer`'s contents into this image.
+    ///
+    /// The image must already be in `TRANSFER_DST_OPTIMAL` layout (see
+    /// [`Self::record_transition_layout`]). `buffer` should be a staging buffer in
+    /// `TRANSFER_SRC` usage holding tightly-packed texel data.
+    pub fn record_copy_from_buffer(&self, command_buffer: &CommandBuffer, buffer: &Buffer<u8>) {
+        let region = vk::BufferImageCopy::builder()
+            .buffer_offset(0)
+            // Tightly packed: 0 means "no padding between rows/layers".
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::builder()
+                    .aspect_mask(self.aspect_mask)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1)
+                    .build(),
+            )
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .image_extent(self.extent);
 
-        command_buffer
-            .handle_mut()?
-            .copy_buffer_to_image(CopyBufferToImageInfo {
-                dst_image_layout: ImageLayout::TransferDstOptimal,
-                regions: [region].into(),
-                ..CopyBufferToImageInfo::buffer_image(buffer.handle().clone(), self.handle.clone())
-            })?;
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                command_buffer.handle,
+                buffer.handle,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&region),
+            );
+        }
+    }
+}
 
-        Ok(())
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_image_view(self.view, None);
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
     }
 }

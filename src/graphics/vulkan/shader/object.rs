@@ -3,13 +3,13 @@ use std::sync::Arc;
 use ash::vk;
 use glam::Mat4;
 
-use crate::graphics2::vertex::Vertex;
-use crate::graphics2::vulkan::buffer::Buffer;
-use crate::graphics2::vulkan::command_buffer::CommandBuffer;
-use crate::graphics2::vulkan::device::Device;
-use crate::graphics2::vulkan::pipeline::Pipeline;
-use crate::graphics2::vulkan::renderpass::RenderPass;
-use crate::graphics2::vulkan::uniform::GlobalUniformObject;
+use crate::graphics::vertex::Vertex;
+use crate::graphics::vulkan::buffer::Buffer;
+use crate::graphics::vulkan::command_buffer::CommandBuffer;
+use crate::graphics::vulkan::device::Device;
+use crate::graphics::vulkan::pipeline::Pipeline;
+use crate::graphics::vulkan::renderpass::RenderPass;
+use crate::graphics::vulkan::uniform::GlobalUniformObject;
 
 use super::Error;
 use super::ShaderStage;

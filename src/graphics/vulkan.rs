@@ -1,578 +1,722 @@
+#![allow(dead_code)]
+use std::ffi::CStr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use glam::vec3;
-use glam::Mat4;
-use log::debug;
-use log::error;
-use log::info;
-use log::trace;
-use log::warn;
-use smallvec::smallvec;
-use vulkano::buffer::BufferUsage;
-use vulkano::command_buffer::allocator::StandardCommandBufferAllocator;
-use vulkano::command_buffer::CommandBufferUsage;
-use vulkano::descriptor_set::allocator::StandardDescriptorSetAllocator;
-use vulkano::device::physical::PhysicalDeviceType;
-use vulkano::device::Device;
-use vulkano::device::DeviceCreateInfo;
-use vulkano::device::DeviceExtensions;
-use vulkano::device::Features;
-use vulkano::device::Queue;
-use vulkano::device::QueueCreateInfo;
-use vulkano::device::QueueFlags;
-use vulkano::instance::debug::DebugUtilsMessageSeverity;
-use vulkano::instance::debug::DebugUtilsMessageType;
-use vulkano::instance::debug::DebugUtilsMessenger;
-use vulkano::instance::debug::DebugUtilsMessengerCallback;
-use vulkano::instance::debug::DebugUtilsMessengerCreateInfo;
-use vulkano::instance::Instance;
-use vulkano::instance::InstanceCreateInfo;
-use vulkano::instance::InstanceExtensions;
-use vulkano::memory::allocator::MemoryTypeFilter;
-use vulkano::memory::allocator::StandardMemoryAllocator;
-use vulkano::pipeline::graphics::viewport::Viewport;
-use vulkano::swapchain::acquire_next_image;
-use vulkano::swapchain::Surface;
-use vulkano::swapchain::SwapchainAcquireFuture;
-use vulkano::swapchain::SwapchainPresentInfo;
-use vulkano::sync;
-use vulkano::sync::GpuFuture;
-use vulkano::Validated;
-use vulkano::VulkanError;
-use vulkano::VulkanLibrary;
+use ash::extensions::ext::DebugUtils;
+use ash::extensions::khr::Surface;
+use ash::extensions::khr::Swapchain;
+use ash::vk;
+use ash::Entry;
+use itertools::Itertools;
+use raw_window_handle::HasRawDisplayHandle;
+use raw_window_handle::HasRawWindowHandle;
+use thiserror::Error;
 use winit::event_loop::EventLoop;
 use winit::window::Window;
 
 use crate::graphics::vertex::Vertex;
-use crate::graphics::vulkan::buffer::Buffer;
+use crate::graphics::vulkan::command_buffer::CommandBufferLevel;
+use crate::graphics::vulkan::command_buffer::CommandPoolCreateFlags;
+use crate::graphics::vulkan::device::Device;
+use crate::graphics::vulkan::device::PhysicalDeviceFeatures;
 use crate::graphics::vulkan::framebuffer::generate_framebuffers;
-use crate::graphics::vulkan::renderpass::RenderPass;
+use crate::graphics::vulkan::instance::Instance;
+use crate::graphics::vulkan::shader::object::ObjectShader;
+use crate::graphics::vulkan::sync::FenceCreateFlags;
+use crate::graphics::RenderArea;
+use crate::graphics::Rgba;
+use glam::vec3;
+use glam::Mat4;
 
+use self::buffer::Buffer;
 use self::command_buffer::CommandBuffer;
+use self::command_buffer::CommandBufferUsage;
+use self::command_buffer::CommandPool;
 use self::framebuffer::Framebuffer;
-use self::shaders::object::ObjectShader;
+use self::renderpass::RenderPass;
 use self::swapchain::SwapchainContext;
-
-use super::GraphicsError;
+use self::sync::Fence;
 
 mod buffer;
 mod command_buffer;
+mod device;
 mod framebuffer;
 mod image;
+mod instance;
 mod pipeline;
 mod renderpass;
-mod shaders;
+mod shader;
 mod swapchain;
+mod sync;
+mod uniform;
 
 /// Vulkan graphics context.
-#[allow(dead_code)]
-pub struct VulkanContext {
+pub(crate) struct VulkanContext {
     /// Reference to winit Window.
     window: Arc<Window>,
 
     /// Vulkan Instance.
-    pub(super) instance: Arc<Instance>,
+    instance: Arc<Instance>,
 
     #[cfg(debug_assertions)]
     /// Vulkan debug utils messenger.
-    _debug_messenger: DebugUtilsMessenger,
+    _debug_loader: DebugUtils,
+    #[cfg(debug_assertions)]
+    _debug_messenger: vk::DebugUtilsMessengerEXT,
 
     /// Vulkan swapchain screen Surface.
-    pub(super) surface: Arc<Surface>,
+    surface: Arc<Surface>,
+    surface_khr: vk::SurfaceKHR,
 
     /// Vulkan logical device.
-    pub(super) device: Arc<Device>,
+    device: Arc<Device>,
 
     /// Vulkan graphics queue.
-    pub(super) queue: Arc<Queue>,
+    queue: vk::Queue,
 
-    /// Vulkan memory allocator.
-    pub(super) memory_allocator: Arc<StandardMemoryAllocator>,
-
-    /// Command buffer allocator.
-    ///
-    /// This abstracts the usage of [Command Pools](https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkCommandPool.html).
-    pub(super) command_buffer_allocator: Arc<StandardCommandBufferAllocator>,
-
-    /// Vulkan descriptor set allocator.
-    pub(super) descriptor_set_allocator: Arc<StandardDescriptorSetAllocator>,
-
-    /// Vulkan swapchain.
+    /// Swapchain context.
     swapchain: SwapchainContext,
-
-    /// Vulkan main render_pass.
-    render_pass: RenderPass,
-
-    /// Vulkan Swapchain framebuffers.
-    framebuffers: Vec<Framebuffer>,
-
-    /// Graphics CommandBuffers
-    graphics_command_buffers: Vec<CommandBuffer>,
 
     /// Determines if the swapchain must be recreated.
     ///
     /// This is used when the window size changes.
-    pub(crate) recreate_swapchain: bool,
+    pub(super) recreate_swapchain: bool,
 
-    /// Dynamic viewport used when we resize window.
-    pub(super) viewport: Viewport,
+    /// Vulkan main renderpass.
+    renderpass: RenderPass,
+
+    /// Vulkan swapchain framebuffers.
+    framebuffers: Vec<Framebuffer>,
+
+    /// Vulkan command pool.
+    command_pool: CommandPool,
+
+    /// Vulkan graphics command buffers.
+    /// Note: there's one command buffer for each swapchain image.
+    graphics_command_buffers: Vec<CommandBuffer>,
+
+    /// Represents when an image is available to be rendered to.
+    image_available_semaphores: Vec<vk::Semaphore>,
+
+    /// Represents when a queue is ready to be presented.
+    queue_complete_semaphores: Vec<vk::Semaphore>,
+
+    in_flight_fence_count: u32,
+    in_flight_fences: Vec<Arc<Fence>>,
+
+    /// This actually holds pointers to the [`Fence`]s owned by [`Self::in_flight_fences`].
+    images_in_flight: Vec<Option<Arc<Fence>>>,
+
+    current_frame: u8,
 
     /// The current image we're drawing to.
     image_index: u32,
 
-    // TODO: refactor this to use "raw" vulkan synchronization instead of this vulkano mechanism.
-    //
-    // We'll need to use the PrimaryCommandBufferAbstract trait to actually execute the command
-    // with command_buffer.execute_after();
-    //
-    /// Vulkano Synchronization mechanism.
-    sync: Option<Box<dyn GpuFuture>>,
-    swapchain_future: Option<SwapchainAcquireFuture>,
+    /// Dynamic viewport used when we resize window.
+    viewport: vk::Viewport,
 
+    /// Shader used to draw objects.
     object_shader: ObjectShader,
 
+    /// Test geometry vertex buffer (device local).
     object_vertex_buffer: Buffer<Vertex>,
+
+    /// Test geometry index buffer (device local).
     object_index_buffer: Buffer<u32>,
 }
 
 impl VulkanContext {
     /// Creates a new [`VulkanContext`] instance.
-    pub fn new(event_loop: &EventLoop<()>, window: Arc<Window>) -> Result<Self, GraphicsError> {
-        let library = VulkanLibrary::new()?;
-        let required_extensions = Surface::required_extensions(event_loop)?;
+    pub fn new(_event_loop: &EventLoop<()>, window: Arc<Window>) -> Result<Self, Error> {
+        let entry = Entry::linked();
+        let application_info = vk::ApplicationInfo::builder()
+            .api_version(vk::make_api_version(0, 1, 3, 0))
+            .application_name(c"Woody Engine");
 
-        let extensions = InstanceExtensions {
+        let mut extensions =
+            ash_window::enumerate_required_extensions(window.raw_display_handle())?.to_vec();
+        extensions.push(DebugUtils::name().as_ptr());
+
+        extensions.extend_from_slice(&[
+            DebugUtils::name().as_ptr(),
+            #[cfg(target_os = "macos")]
+            c"VK_KHR_portability_enumeration".as_ptr(),
+        ]);
+
+        log::debug!(
+            "Vulkan loaded extensions: {:?}",
+            debug_str_raw_pointers(&extensions)
+        );
+
+        let layers = [
             #[cfg(debug_assertions)]
-            ext_debug_utils: true,
-            ..required_extensions
-        };
+            c"VK_LAYER_KHRONOS_validation".as_ptr(),
+        ];
 
-        debug!("Vulkan required extensions: {:?}", extensions);
+        log::debug!(
+            "Vulkan loaded layers: {:?}",
+            debug_str_raw_pointers(&layers)
+        );
 
-        let info = InstanceCreateInfo {
-            enabled_extensions: extensions,
-            #[cfg(debug_assertions)]
-            enabled_layers: vec!["VK_LAYER_KHRONOS_validation".to_string()],
-            ..InstanceCreateInfo::application_from_cargo_toml()
-        };
-        let instance = Instance::new(library, info)?;
+        let instance_create_flags = vk::InstanceCreateFlags::default();
+
+        #[cfg(target_os = "macos")]
+        let instance_create_flags =
+            instance_create_flags | vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+
+        let instance_create_info = vk::InstanceCreateInfo::builder()
+            .application_info(&application_info)
+            .enabled_extension_names(&extensions)
+            .enabled_layer_names(&layers)
+            .flags(instance_create_flags);
+
+        let instance = Instance::new(entry.clone(), &instance_create_info)?;
+        let instance = Arc::new(instance);
 
         #[cfg(debug_assertions)]
-        let _debug_messenger = unsafe {
-            DebugUtilsMessenger::new(
-                instance.clone(),
-                DebugUtilsMessengerCreateInfo {
-                    message_severity: DebugUtilsMessageSeverity::VERBOSE
-                        | DebugUtilsMessageSeverity::INFO
-                        | DebugUtilsMessageSeverity::WARNING
-                        | DebugUtilsMessageSeverity::ERROR,
+        let debug_info = vk::DebugUtilsMessengerCreateInfoEXT::builder()
+            .message_severity(
+                vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::INFO
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+            )
+            .message_type(
+                vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE
+                    | vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING,
+            )
+            .pfn_user_callback(Some(vk_debug_callback));
 
-                    message_type: DebugUtilsMessageType::GENERAL
-                        | DebugUtilsMessageType::VALIDATION
-                        | DebugUtilsMessageType::PERFORMANCE,
+        #[cfg(debug_assertions)]
+        let debug_utils_loader = DebugUtils::new(&entry, &instance);
 
-                    ..DebugUtilsMessengerCreateInfo::user_callback(
-                        DebugUtilsMessengerCallback::new(
-                            |message_severity, message_type, callback_data| match message_severity {
-                                DebugUtilsMessageSeverity::VERBOSE => {
-                                    trace!("({:?}) {}", message_type, callback_data.message)
-                                }
-                                DebugUtilsMessageSeverity::INFO => {
-                                    info!("({:?}) {}", message_type, callback_data.message)
-                                }
+        #[cfg(debug_assertions)]
+        let debug_callback =
+            unsafe { debug_utils_loader.create_debug_utils_messenger(&debug_info, None)? };
 
-                                DebugUtilsMessageSeverity::WARNING => {
-                                    warn!("({:?}) {}", message_type, callback_data.message)
-                                }
-
-                                DebugUtilsMessageSeverity::ERROR => {
-                                    error!("({:?}) {}", message_type, callback_data.message)
-                                }
-                                _ => error!(
-                                    "UNKNOWN MESSAGE SEVERITY ({:?}) {}",
-                                    message_type, callback_data.message
-                                ),
-                            },
-                        ),
-                    )
-                },
+        let surface = unsafe {
+            ash_window::create_surface(
+                &entry,
+                &instance,
+                window.raw_display_handle(),
+                window.raw_window_handle(),
+                None,
             )?
         };
+        let surface_loader = Arc::new(Surface::new(&entry, &instance));
 
-        let surface = Surface::from_window(instance.clone(), window.clone())?;
+        let device_extensions = [
+            Swapchain::name().as_ptr(),
+            c"VK_KHR_separate_depth_stencil_layouts".as_ptr(),
+            #[cfg(target_os = "macos")]
+            c"VK_KHR_portability_subset".as_ptr(),
+        ];
 
-        let device_extensions = DeviceExtensions {
-            khr_swapchain: true,
-            khr_separate_depth_stencil_layouts: true,
-            ..DeviceExtensions::empty()
-        };
+        log::debug!(
+            "Vulkan physical device extensions: {:?}",
+            debug_str_raw_pointers(&device_extensions)
+        );
 
-        let device_features = Features {
-            separate_depth_stencil_layouts: true,
+        let device_features = PhysicalDeviceFeatures {
             sampler_anisotropy: true,
             sample_rate_shading: true,
             ..Default::default()
         };
 
-        debug!("Device extensions {:?}", device_extensions);
-        debug!("Device features {:?}", device_features);
-
         let (physical_device, queue_family_index) = instance
-            .enumerate_physical_devices()?
-            .filter(|device| device.supported_extensions().contains(&device_extensions))
-            .filter(|device| device.supported_features().contains(&device_features))
+            .enumerate_physical_devices()
+            .filter(|device| device.features().contains(&device_features))
+            .filter(|device| device.supports_extensions(debug_str_raw_pointers(&device_extensions)))
             .filter_map(|device| {
-                device
-                    .queue_family_properties()
-                    .iter()
-                    .enumerate()
-                    .position(|(index, queue)| {
-                        queue.queue_flags.contains(QueueFlags::GRAPHICS)
-                            && device
-                                .surface_support(index as u32, &surface)
-                                .unwrap_or(false)
-                    })
-                    .map(|index| (device, index as u32))
+                let (queue_family_index, _) =
+                    device
+                        .queue_family_properties()
+                        .enumerate()
+                        .find(|(index, queue)| {
+                            queue.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                                && device
+                                    .supports_surface(*index as _, &surface_loader, surface)
+                                    .unwrap_or(false)
+                        })?;
+
+                Some((device, queue_family_index as u32))
             })
             .min_by_key(|(device, _)| match device.properties().device_type {
-                PhysicalDeviceType::DiscreteGpu => 0,
-                PhysicalDeviceType::IntegratedGpu => 1,
-                PhysicalDeviceType::VirtualGpu => 2,
-                PhysicalDeviceType::Cpu => 3,
-                PhysicalDeviceType::Other => 4,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+                vk::PhysicalDeviceType::CPU => 3,
+                vk::PhysicalDeviceType::OTHER => 4,
                 _ => 5,
             })
-            .ok_or(GraphicsError::NoSuitablePhysicalDevice)?;
+            .ok_or(Error::NoSuitablePhysicalDevice)?;
 
-        info!(
-            "Selected physical device ( {} : {:?} )",
+        log::info!(
+            "Selected physical device ( {:?} : {:?} )",
             physical_device.properties().device_name,
             physical_device.properties().device_type
         );
 
-        let (device, mut queues) = Device::new(
-            physical_device,
-            DeviceCreateInfo {
-                enabled_extensions: device_extensions,
-                enabled_features: device_features,
-                queue_create_infos: vec![QueueCreateInfo {
-                    queue_family_index,
-                    queues: vec![1.0],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        )?;
-        let queue = queues.next().ok_or(GraphicsError::NoDeviceQueues)?;
+        let queue_create_info = vk::DeviceQueueCreateInfo::builder()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&[1.0]);
 
-        let memory_allocator = Arc::new(StandardMemoryAllocator::new_default(device.clone()));
-        let command_buffer_allocator = Arc::new(StandardCommandBufferAllocator::new(
-            device.clone(),
-            Default::default(),
-        ));
-        let descriptor_set_allocator = Arc::new(StandardDescriptorSetAllocator::new(
-            device.clone(),
-            Default::default(),
-        ));
+        let device_features = device_features.into();
+        let device_create_info = vk::DeviceCreateInfo::builder()
+            .queue_create_infos(std::slice::from_ref(&queue_create_info))
+            .enabled_extension_names(&device_extensions)
+            .enabled_features(&device_features);
+
+        let device = Device::new(&instance, physical_device.clone(), &device_create_info)?;
+        let device = Arc::new(device);
+
+        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
         let swapchain = SwapchainContext::new(
-            memory_allocator.clone(),
+            instance.clone(),
             device.clone(),
-            surface.clone(),
-            window.inner_size().width,
-            window.inner_size().height,
+            surface,
+            surface_loader.clone(),
+            queue_family_index,
+            vk::Extent2D {
+                width: window.inner_size().width,
+                height: window.inner_size().height,
+            },
         )?;
 
-        let render_pass = RenderPass::new(
+        let renderpass = RenderPass::new(
             device.clone(),
             &swapchain,
-            [0, 0, window.inner_size().width, window.inner_size().height],
-            [0.0, 0.0, 0.2, 1.0],
+            RenderArea::from(window.inner_size()),
+            Rgba(0.0, 0.0, 0.2, 1.0),
             1.0,
             0,
         )?;
 
-        let framebuffers = generate_framebuffers(&render_pass, &swapchain)?;
+        let framebuffers = generate_framebuffers(&device, &renderpass, &swapchain)?;
 
-        // Create one command buffer for each swapchain image.
-        let mut graphics_command_buffers = Vec::with_capacity(swapchain.images.len());
-        for _ in 0..=swapchain.images.len() {
-            let command_buffer =
-                CommandBuffer::new(command_buffer_allocator.clone(), queue_family_index)?;
+        let command_pool = CommandPool::new(
+            device.clone(),
+            queue_family_index,
+            CommandPoolCreateFlags::ResetCommandBuffer,
+        )?;
 
-            graphics_command_buffers.push(command_buffer);
-        }
+        // Create one commend buffer for each swapchain image.
+        let graphics_command_buffers = (0..=SwapchainContext::MAX_FRAMES_IN_FLIGHT)
+            .map(|_| command_pool.allocate(CommandBufferLevel::Primary))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        info!("Graphics command buffers created");
+        let semaphore_create_info = vk::SemaphoreCreateInfo::builder();
 
-        //////// TEMPORARY BUFFER TEST
+        let (image_available_semaphores, queue_complete_semaphores, in_flight_fences) = (0
+            ..=SwapchainContext::MAX_FRAMES_IN_FLIGHT)
+            .map(|_| unsafe {
+                (
+                    device.create_semaphore(&semaphore_create_info, None),
+                    device.create_semaphore(&semaphore_create_info, None),
+                    Fence::new(device.clone(), FenceCreateFlags::Signaled),
+                )
+            })
+            .multiunzip::<(Vec<_>, Vec<_>, Vec<_>)>();
 
+        let image_available_semaphores = image_available_semaphores
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let queue_complete_semaphores = queue_complete_semaphores
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let in_flight_fences = in_flight_fences
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+
+        let images_in_flight = vec![None; swapchain.images.len()];
+
+        let mem_properties = device.physical_device().memory_properties();
+
+        // TEMPORARY: test geometry, staging -> device local upload.
         let vertices = [
             Vertex::new(vec3(0.0, -0.5, 0.0)),
             Vertex::new(vec3(0.5, 0.5, 0.0)),
             Vertex::new(vec3(0.0, 0.5, 0.0)),
             Vertex::new(vec3(0.5, -0.5, 0.0)),
         ];
-        let indices = [2, 1, 0, 1, 3, 0];
+        let indices = [2u32, 1, 0, 1, 3, 0];
 
-        let mut object_vertex_buffer = Buffer::<Vertex>::new(
-            memory_allocator.clone(),
-            BufferUsage::VERTEX_BUFFER | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC,
-            MemoryTypeFilter::PREFER_DEVICE,
-            std::mem::size_of::<Vertex>() as u64 * 1024 * 1024,
+        let object_vertex_buffer = Buffer::<Vertex>::new(
+            device.clone(),
+            mem_properties,
+            vertices.len() as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
 
-        let mut object_index_buffer = Buffer::<u32>::new(
-            memory_allocator.clone(),
-            BufferUsage::INDEX_BUFFER | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC,
-            MemoryTypeFilter::PREFER_DEVICE,
-            std::mem::size_of::<Vertex>() as u64 * 1024 * 1024,
+        let object_index_buffer = Buffer::<u32>::new(
+            device.clone(),
+            mem_properties,
+            indices.len() as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
 
-        let staging_vertex_buffer = Buffer::new_initialized(
-            memory_allocator.clone(),
-            BufferUsage::VERTEX_BUFFER | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC,
-            MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+        let staging_vertex_buffer = Buffer::from_data(
+            device.clone(),
+            mem_properties,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             &vertices,
         )?;
 
-        let staging_index_buffer = Buffer::new_initialized(
-            memory_allocator.clone(),
-            BufferUsage::INDEX_BUFFER | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC,
-            MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+        let staging_index_buffer = Buffer::from_data(
+            device.clone(),
+            mem_properties,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             &indices,
         )?;
 
-        object_vertex_buffer.copy_from(
-            command_buffer_allocator.clone(),
-            queue.clone(),
-            staging_vertex_buffer,
-            0,
-            0,
-        )?;
+        object_vertex_buffer.copy_from(&staging_vertex_buffer, &command_pool, queue)?;
+        object_index_buffer.copy_from(&staging_index_buffer, &command_pool, queue)?;
 
-        object_index_buffer.copy_from(
-            command_buffer_allocator.clone(),
-            queue.clone(),
-            staging_index_buffer,
-            0,
-            0,
-        )?;
+        drop(staging_vertex_buffer);
+        drop(staging_index_buffer);
 
-        //////// TEMPORARY BUFFER TEST
-
-        let viewport = Viewport {
-            offset: [0.0, 0.0],
-            extent: [swapchain.image_width(), swapchain.image_height()],
-            depth_range: 0f32..=1f32,
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: window.inner_size().width as f32,
+            height: window.inner_size().height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
         };
 
-        let sync = Some(sync::now(device.clone()).boxed());
-
         let object_shader = ObjectShader::new(
-            memory_allocator.clone(),
-            descriptor_set_allocator.clone(),
             device.clone(),
-            &render_pass,
-            swapchain.images.len() as u32,
+            mem_properties,
+            &renderpass,
+            swapchain.images.len() as _,
         )?;
 
-        Ok(VulkanContext {
+        Ok(Self {
             window,
             instance,
             #[cfg(debug_assertions)]
-            _debug_messenger,
-            surface,
+            _debug_loader: debug_utils_loader,
+            #[cfg(debug_assertions)]
+            _debug_messenger: debug_callback,
+            surface: surface_loader,
+            surface_khr: surface,
             device,
             queue,
-            memory_allocator,
-            command_buffer_allocator,
-            descriptor_set_allocator,
             swapchain,
-            render_pass,
-            framebuffers,
-            graphics_command_buffers,
             recreate_swapchain: false,
-            viewport,
-            image_index: 0,
-            sync,
-            swapchain_future: None,
+            renderpass,
+            framebuffers,
             object_shader,
             object_vertex_buffer,
             object_index_buffer,
+            command_pool,
+            graphics_command_buffers,
+            image_available_semaphores,
+            queue_complete_semaphores,
+            in_flight_fence_count: in_flight_fences.len() as _,
+            in_flight_fences,
+            images_in_flight,
+            current_frame: 0,
+            image_index: 0,
+            viewport,
         })
     }
 
-    pub(crate) fn update_global_state(
-        &mut self,
-        projection: Mat4,
-        view: Mat4,
-    ) -> Result<(), GraphicsError> {
-        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
-
-        self.object_shader.bind(command_buffer)?;
-
-        let global_uniform_object = self.object_shader.global_uniform_object_mut();
-
-        global_uniform_object.projection = projection;
-        global_uniform_object.view = view;
-
-        // Writting to the uniform buffer must happen after waiting for the acquire future and
-        // cleaning up, otherwise the buffer is still going to be marked as in use by the device.
-        self.swapchain_future.as_ref().unwrap().wait(None)?;
-        self.sync.as_mut().unwrap().cleanup_finished();
-
-        match self
-            .object_shader
-            .update_global_state(self.image_index, command_buffer)
-        {
-            Ok(_) => {}
-            Err(err) => {
-                error!("Error updating global state: {}", err);
-
-                return Err(err);
-            }
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn update_object(&mut self, model: Mat4) -> Result<(), GraphicsError> {
-        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
-
-        self.object_shader.update_state(model, command_buffer)?;
-
-        self.object_shader.bind(command_buffer)?;
-
-        command_buffer
-            .handle_mut()?
-            .bind_vertex_buffers(0, self.object_vertex_buffer.handle().clone())?;
-
-        command_buffer
-            .handle_mut()?
-            .bind_index_buffer(self.object_index_buffer.handle().clone())?;
-
-        command_buffer.handle_mut()?.draw_indexed(
-            self.object_index_buffer.handle().len() as u32,
-            1,
-            0,
-            0,
-            0,
-        )?;
-
-        Ok(())
-    }
-
-    pub(crate) fn begin_frame(&mut self) -> Result<bool, GraphicsError> {
+    pub fn begin_frame(&mut self) -> Result<(), Error> {
         if self.recreate_swapchain {
-            debug!("Entering swapchain recreation");
+            unsafe {
+                self.device.device_wait_idle()?;
+            }
+
+            self.images_in_flight = vec![None; self.swapchain.images.len()];
 
             let width = self.window.inner_size().width;
             let height = self.window.inner_size().height;
 
-            self.swapchain.recreate(width, height)?;
+            log::trace!("Recreating swapchain");
+            self.swapchain
+                .recreate_swapchain(vk::Extent2D { width, height })?;
 
-            debug!("Updating viewport extent to window inner size");
-            self.viewport.extent = self.window.inner_size().into();
+            self.viewport.width = width as f32;
+            self.viewport.height = height as f32;
 
-            debug!("Updating render_pass extent");
-            self.render_pass.update_extent(width, height);
+            log::trace!("Updating Renderpass RenderArea");
+            *self.renderpass.render_area_mut() = self.window.inner_size().into();
 
-            debug!("Recreating framebuffers");
-            self.framebuffers = generate_framebuffers(&self.render_pass, &self.swapchain)?;
-
-            // TODO: maybe recalculate the device depth format?
+            log::trace!("Recreating framebuffers");
+            self.framebuffers =
+                generate_framebuffers(&self.device, &self.renderpass, &self.swapchain)?;
 
             self.recreate_swapchain = false;
 
-            debug!("Skipping frame due to swapchain recreation");
-            return Ok(false);
+            return Err(Error::Unpresentable);
         }
 
-        let (image_index, suboptimal, acquire_future) = match acquire_next_image(
-            self.swapchain.handle.clone(),
-            Some(Duration::from_nanos(u64::MAX - 1)),
+        // Wait for the current frame to complete.
+        if !self.in_flight_fences[self.current_frame as usize].wait(u64::MAX)? {
+            log::warn!("In-flight fence wait failed.");
+
+            return Err(Error::Unpresentable);
+        }
+
+        self.image_index = match self.swapchain.acquire_next_image(
+            u64::MAX,
+            self.image_available_semaphores[self.current_frame as usize],
+            None,
         ) {
-            Ok(next) => next,
-            Err(Validated::Error(VulkanError::OutOfDate)) => {
-                self.recreate_swapchain = true;
-                return Ok(false);
+            Ok((index, suboptimal)) => {
+                if suboptimal {
+                    self.recreate_swapchain = true;
+                }
+                index
             }
-            Err(err) => return Err(GraphicsError::from(err)),
+
+            Err(Error::OutOfDate) | Err(Error::Suboptimal) => {
+                self.recreate_swapchain = true;
+                return Err(Error::Unpresentable);
+            }
+
+            Err(error) => return Err(error),
         };
 
-        // Wait until we have the swapchain image
-        acquire_future.wait(None)?;
-
-        self.image_index = image_index;
-        self.swapchain_future = Some(acquire_future);
-
-        if suboptimal {
-            self.recreate_swapchain = true;
-        }
-
         let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
-        command_buffer.reset();
         command_buffer.begin(CommandBufferUsage::MultipleSubmit)?;
 
-        command_buffer
-            .handle_mut()?
-            .set_viewport(0, smallvec![self.viewport.clone()])?;
+        unsafe {
+            self.device
+                .cmd_set_viewport(command_buffer.handle, 0, &[self.viewport]);
+            self.device.cmd_set_scissor(
+                command_buffer.handle,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: self.window.inner_size().width,
+                        height: self.window.inner_size().height,
+                    },
+                }],
+            )
+        }
 
-        self.render_pass.begin(
+        self.renderpass.begin(
             command_buffer,
             &self.framebuffers[self.image_index as usize],
-        )?;
+        );
 
-        Ok(true)
+        Ok(())
     }
 
-    pub(crate) fn end_frame(&mut self) -> Result<(), GraphicsError> {
+    pub fn end_frame(&mut self) -> Result<(), Error> {
         let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
 
-        self.render_pass.end(command_buffer)?;
+        self.renderpass.end(command_buffer);
+        command_buffer.end()?;
 
-        let ended_command_buffer = command_buffer.end()?;
+        if let Some(images_in_flight) = &self.images_in_flight[self.image_index as usize] {
+            // Make sure the previous frame is not using this image.
+            images_in_flight.wait(u64::MAX)?;
+        }
 
-        self.sync
-            .as_mut()
-            .ok_or(GraphicsError::SynchronizationNotInitialized)?
-            .cleanup_finished();
+        // Mark the image fence as in-use by this frame.
+        self.images_in_flight[self.image_index as usize] =
+            Some(self.in_flight_fences[self.current_frame as usize].clone());
 
-        let swapchain_future = self
-            .swapchain_future
-            .take()
-            .ok_or(GraphicsError::SynchronizationNotInitialized)?;
+        // Reset the fence for use in the next frame.
+        self.in_flight_fences[self.current_frame as usize].reset()?;
 
-        let future = self
-            .sync
-            .take()
-            .ok_or(GraphicsError::SynchronizationNotInitialized)?
-            .join(swapchain_future)
-            .then_execute(self.queue.clone(), ended_command_buffer)?
-            .then_swapchain_present(
-                self.queue.clone(),
-                SwapchainPresentInfo::swapchain_image_index(
-                    self.swapchain.handle.clone(),
-                    self.image_index,
-                ),
-            )
-            .then_signal_fence_and_flush();
+        let submit_info = vk::SubmitInfo::builder()
+            .command_buffers(std::slice::from_ref(&command_buffer.handle))
+            .signal_semaphores(std::slice::from_ref(
+                &self.queue_complete_semaphores[self.current_frame as usize],
+            ))
+            .wait_semaphores(std::slice::from_ref(
+                &self.image_available_semaphores[self.current_frame as usize],
+            ))
+            .wait_dst_stage_mask(std::slice::from_ref(
+                &vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            ));
 
-        command_buffer.update_submitted();
+        unsafe {
+            self.device.queue_submit(
+                self.queue,
+                std::slice::from_ref(&submit_info),
+                self.in_flight_fences[self.current_frame as usize].handle,
+            )?;
 
-        match future.map_err(Validated::unwrap) {
-            Ok(future) => self.sync = Some(future.boxed()),
+            match self.swapchain.present(
+                self.queue,
+                self.queue_complete_semaphores[self.current_frame as usize],
+                self.image_index,
+            ) {
+                Ok(_) | Err(Error::OutOfDate) | Err(Error::Suboptimal) => {}
+                err @ Err(_) => err?,
+            };
+        }
 
-            Err(VulkanError::OutOfDate) => {
-                self.recreate_swapchain = true;
-                self.sync = Some(sync::now(self.device.clone()).boxed());
-            }
+        self.current_frame += 1;
+        self.current_frame %= SwapchainContext::MAX_FRAMES_IN_FLIGHT;
 
-            Err(err) => return Err(GraphicsError::from(err)),
+        Ok(())
+    }
+
+    /// Updates the global (per-frame) state: binds the object pipeline and
+    /// uploads the global uniforms for the current swapchain image.
+    ///
+    /// Must be called between [`Self::begin_frame`] and [`Self::end_frame`].
+    pub(crate) fn update_global_state(
+        &mut self,
+        projection: Mat4,
+        view: Mat4,
+    ) -> Result<(), Error> {
+        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
+
+        self.object_shader.bind(command_buffer);
+
+        let global_uniform_object = self.object_shader.global_uniform_object_mut();
+        global_uniform_object.projection = projection;
+        global_uniform_object.view = view;
+
+        // Safe to write here: begin_frame already waited on the in-flight
+        // fence, so the buffer is not in use by the device.
+        self.object_shader
+            .update_global_state(self.image_index, command_buffer)
+    }
+
+    /// Records the object draw: model push constant + vertex/index binding +
+    /// indexed draw.
+    ///
+    /// Must be called after [`Self::update_global_state`] in the same frame.
+    pub(crate) fn update_object(&mut self, model: Mat4) -> Result<(), Error> {
+        let command_buffer = &mut self.graphics_command_buffers[self.image_index as usize];
+
+        self.object_shader.update_state(model, command_buffer);
+
+        unsafe {
+            self.device.cmd_bind_vertex_buffers(
+                command_buffer.handle,
+                0,
+                &[self.object_vertex_buffer.handle],
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                command_buffer.handle,
+                self.object_index_buffer.handle,
+                0,
+                vk::IndexType::UINT32,
+            );
+            self.device.cmd_draw_indexed(
+                command_buffer.handle,
+                self.object_index_buffer.len() as u32,
+                1,
+                0,
+                0,
+                0,
+            );
         }
 
         Ok(())
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub(crate) enum Error {
+    #[error(r#"Vulkan returned an error: {0}.
+See https://www.khronos.org/registry/vulkan/specs/1.3-extensions/man/html/VkResult.html for more information."#)]
+    VkResult(#[from] vk::Result),
+
+    #[error("Could not find any suitable physical device")]
+    NoSuitablePhysicalDevice,
+
+    #[error("Device does not support any candidate depth formats")]
+    NoSupportedDepthFormat,
+
+    #[error("Could not find a suitable memory index")]
+    NoSuitableMemoryIndex,
+
+    #[error("Swapchain no longer matches Surface but can still be used.")]
+    Suboptimal,
+
+    #[error("Swapchain is out of date with Surface and must be recreated.")]
+    OutOfDate,
+
+    #[error("The current frame is not presentable, and so it must be skipped.")]
+    Unpresentable,
+
+    #[error("Unsupported image layout transition from {0:?} to {1:?}")]
+    UnsupportedLayoutTransition(vk::ImageLayout, vk::ImageLayout),
+}
+
+unsafe extern "system" fn vk_debug_callback(
+    message_severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    message_type: vk::DebugUtilsMessageTypeFlagsEXT,
+    callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT,
+    _user_data: *mut std::os::raw::c_void,
+) -> vk::Bool32 {
+    let message = CStr::from_ptr((*callback_data).p_message).to_string_lossy();
+
+    match message_severity {
+        vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE => {
+            log::trace!("({:?}) {}", message_type, message)
+        }
+        vk::DebugUtilsMessageSeverityFlagsEXT::INFO => {
+            log::info!("({:?}) {}", message_type, message)
+        }
+        vk::DebugUtilsMessageSeverityFlagsEXT::WARNING => {
+            log::warn!("({:?}) {}", message_type, message)
+        }
+        vk::DebugUtilsMessageSeverityFlagsEXT::ERROR => {
+            log::error!("({:?}) {}", message_type, message)
+        }
+        _ => log::error!("UNKNOWN MESSAGE SEVERITY ({:?}) {}", message_type, message),
+    }
+
+    vk::FALSE
+}
+
+#[inline]
+fn debug_str_raw_pointers(ptrs: &[*const i8]) -> Vec<String> {
+    ptrs.iter()
+        .map(|ptr| {
+            unsafe { CStr::from_ptr(*ptr) }
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect()
+}
+
+impl Drop for VulkanContext {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+
+        // Fences and the device itself are destroyed by their own `Drop`
+        // impls once every Arc<Device> clone is released.
+
+        for semaphore in self.queue_complete_semaphores.iter() {
+            unsafe { self.device.destroy_semaphore(*semaphore, None) };
+        }
+
+        for semaphore in self.image_available_semaphores.iter() {
+            unsafe { self.device.destroy_semaphore(*semaphore, None) };
+        }
+
+        unsafe {
+            #[cfg(debug_assertions)]
+            self._debug_loader
+                .destroy_debug_utils_messenger(self._debug_messenger, None);
+        }
     }
 }

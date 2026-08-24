@@ -1,64 +1,70 @@
 use std::sync::Arc;
 
-use log::debug;
-use vulkano::image::view::ImageView;
-use vulkano::render_pass::Framebuffer as vkFramebuffer;
-use vulkano::render_pass::FramebufferCreateInfo;
+use ash::vk;
 
-use crate::graphics::GraphicsError;
-
+use super::device::Device;
 use super::renderpass::RenderPass;
 use super::swapchain::SwapchainContext;
+use super::Error;
 
+/// Vulkan abstraction to Framebuffer.
 pub struct Framebuffer {
-    handle: Arc<vkFramebuffer>,
+    pub handle: vk::Framebuffer,
+    device: Arc<Device>,
+}
+
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_framebuffer(self.handle, None);
+        }
+    }
 }
 
 impl Framebuffer {
+    /// Creates a new instance of [`Framebuffer`].
     pub fn new(
-        render_pass: &RenderPass,
+        device: Arc<Device>,
+        renderpass: &RenderPass,
         extent: [u32; 2],
-        attachments: Vec<Arc<ImageView>>,
-    ) -> Result<Self, GraphicsError> {
-        let frambuffer = vkFramebuffer::new(
-            render_pass.handle(),
-            FramebufferCreateInfo {
-                attachments,
-                extent,
-                layers: 1,
-                ..Default::default()
-            },
-        )?;
+        attachments: &[vk::ImageView],
+    ) -> Result<Self, Error> {
+        let create_info = vk::FramebufferCreateInfo::builder()
+            .render_pass(renderpass.handle)
+            .attachments(attachments)
+            .width(extent[0])
+            .height(extent[1])
+            .layers(1);
 
-        Ok(Self { handle: frambuffer })
-    }
+        let framebuffer = unsafe { device.create_framebuffer(&create_info, None)? };
 
-    pub fn handle(&self) -> Arc<vkFramebuffer> {
-        self.handle.clone()
+        Ok(Self {
+            handle: framebuffer,
+            device,
+        })
     }
 }
 
 pub fn generate_framebuffers(
-    render_pass: &RenderPass,
+    device: &Arc<Device>,
+    renderpass: &RenderPass,
     swapchain: &SwapchainContext,
-) -> Result<Vec<Framebuffer>, GraphicsError> {
-    let extent = [
-        swapchain.image_width() as u32,
-        swapchain.image_height() as u32,
-    ];
+) -> Result<Vec<Framebuffer>, Error> {
+    log::debug!(
+        "Creating framebuffers for {} image views",
+        swapchain.image_views.len()
+    );
 
-    let mut framebuffers = Vec::with_capacity(swapchain.image_views.len());
-    for image_view in swapchain.image_views.iter() {
-        let framebuffer = Framebuffer::new(
-            render_pass,
-            extent,
-            vec![image_view.clone(), swapchain.depth_attachment.view.clone()],
-        )?;
-
-        framebuffers.push(framebuffer);
-    }
-
-    debug!("Created framebuffers");
-
-    Ok(framebuffers)
+    swapchain
+        .image_views
+        .iter()
+        .map(|image_view| {
+            Framebuffer::new(
+                device.clone(),
+                renderpass,
+                [swapchain.extent.width, swapchain.extent.height],
+                &[*image_view, swapchain.depth_attachment.view],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
 }

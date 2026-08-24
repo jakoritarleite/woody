@@ -1,174 +1,148 @@
 use std::sync::Arc;
 
-use log::info;
-use vulkano::command_buffer::RenderPassBeginInfo;
-use vulkano::command_buffer::SubpassBeginInfo;
-use vulkano::device::Device;
-use vulkano::format::ClearValue;
-use vulkano::image::ImageLayout;
-use vulkano::image::SampleCount;
-use vulkano::render_pass::AttachmentDescription;
-use vulkano::render_pass::AttachmentLoadOp;
-use vulkano::render_pass::AttachmentReference;
-use vulkano::render_pass::AttachmentStoreOp;
-use vulkano::render_pass::RenderPass as vkRenderPass;
-use vulkano::render_pass::RenderPassCreateInfo;
-use vulkano::render_pass::SubpassDependency;
-use vulkano::render_pass::SubpassDescription;
-use vulkano::sync::AccessFlags;
-use vulkano::sync::DependencyFlags;
-use vulkano::sync::PipelineStages;
+use ash::vk;
 
-use crate::graphics::GraphicsError;
+use crate::graphics::RenderArea;
+use crate::graphics::Rgba;
 
 use super::command_buffer::CommandBuffer;
-use super::command_buffer::CommandBufferState;
+use super::device::Device;
 use super::framebuffer::Framebuffer;
 use super::swapchain::SwapchainContext;
+use super::Error;
 
+/// Vulkan abstraction of RenderPass.
 pub struct RenderPass {
-    handle: Arc<vkRenderPass>,
-    // x, y, w, h
-    render_area: [u32; 4],
-    // r, g, b, a
-    clear_colors: [f32; 4],
-    depth: f32,
-    stencil: u32,
+    pub handle: vk::RenderPass,
+    pub render_area: RenderArea,
+    pub clear_colors: Rgba,
+    pub depth: f32,
+    pub stencil: u32,
+    _device: Arc<Device>,
 }
 
 impl RenderPass {
+    /// Creates a new instance of [`RenderPass`].
     pub fn new(
         device: Arc<Device>,
         swapchain: &SwapchainContext,
-        render_area: [u32; 4],
-        clear_colors: [f32; 4],
+        render_area: RenderArea,
+        clear_colors: Rgba,
         depth: f32,
         stencil: u32,
-    ) -> Result<RenderPass, GraphicsError> {
-        info!("Creating color attachment description");
-        let color_attachment = AttachmentDescription {
-            format: swapchain.image_format(),
-            samples: SampleCount::Sample1,
-            load_op: AttachmentLoadOp::Clear,
-            store_op: AttachmentStoreOp::Store,
-            initial_layout: ImageLayout::Undefined,
-            final_layout: ImageLayout::PresentSrc,
-            stencil_load_op: Some(AttachmentLoadOp::DontCare),
-            stencil_store_op: Some(AttachmentStoreOp::DontCare),
-            ..Default::default()
-        };
+    ) -> Result<Self, Error> {
+        log::info!("Creating color attachment description");
+        let color_attachment = vk::AttachmentDescription::builder()
+            .format(swapchain.image_format())
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE);
+        let color_attachment_reference = vk::AttachmentReference::builder()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
 
-        info!("Creating color attachment reference");
-        let color_attachment_reference = AttachmentReference {
-            attachment: 0,
-            layout: ImageLayout::ColorAttachmentOptimal,
-            ..Default::default()
-        };
-
-        info!(
+        log::info!(
             "Creating depth attachment description with format: {:?}",
             swapchain.depth_format
         );
-        let depth_attachment = AttachmentDescription {
-            format: swapchain.depth_format,
-            samples: SampleCount::Sample1,
-            load_op: AttachmentLoadOp::Clear,
-            store_op: AttachmentStoreOp::DontCare,
-            initial_layout: ImageLayout::Undefined,
-            final_layout: ImageLayout::DepthStencilAttachmentOptimal,
-            stencil_load_op: Some(AttachmentLoadOp::Clear),
-            stencil_store_op: Some(AttachmentStoreOp::DontCare),
-            ..Default::default()
-        };
+        let depth_attachment = vk::AttachmentDescription::builder()
+            .format(swapchain.depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE);
+        let depth_attachment_reference = vk::AttachmentReference::builder()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-        info!("Creating depth attachment reference");
-        let depth_attachment_reference = AttachmentReference {
-            attachment: 1,
-            layout: ImageLayout::DepthStencilAttachmentOptimal,
-            ..Default::default()
-        };
+        let attachments = [color_attachment.build(), depth_attachment.build()];
 
-        info!("Creating subpass description");
-        // TODO: check to see how the VkSubpassDescription.pipelineBindPoint is set in vulkano.
-        let subpass_description = SubpassDescription {
-            color_attachments: vec![Some(color_attachment_reference)],
-            depth_stencil_attachment: Some(depth_attachment_reference),
-            ..Default::default()
-        };
+        log::info!("Creating subpass description");
+        let subpass_description = vk::SubpassDescription::builder()
+            .color_attachments(std::slice::from_ref(&color_attachment_reference))
+            .depth_stencil_attachment(&depth_attachment_reference);
 
-        info!("Creating subpass dependency");
-        let subpass_dependency = SubpassDependency {
-            // None specifies VK_SUBPASS_EXTERNAL.
-            //
-            // See: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_SUBPASS_EXTERNAL.html
-            src_subpass: None,
-            dst_subpass: Some(0),
-            src_stages: PipelineStages::COLOR_ATTACHMENT_OUTPUT,
-            dst_stages: PipelineStages::COLOR_ATTACHMENT_OUTPUT,
-            src_access: AccessFlags::empty(),
-            dst_access: AccessFlags::COLOR_ATTACHMENT_READ | AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dependency_flags: DependencyFlags::empty(),
-            ..Default::default()
-        };
+        let subpass_dependency = vk::SubpassDependency::builder()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            )
+            .dependency_flags(vk::DependencyFlags::empty());
 
-        let info = RenderPassCreateInfo {
-            attachments: vec![color_attachment, depth_attachment],
-            subpasses: vec![subpass_description],
-            dependencies: vec![subpass_dependency],
-            ..Default::default()
-        };
+        let renderpass_create_info = vk::RenderPassCreateInfo::builder()
+            .attachments(&attachments)
+            .subpasses(std::slice::from_ref(&subpass_description))
+            .dependencies(std::slice::from_ref(&subpass_dependency));
 
-        info!("Creating render_pass");
-        let render_pass = vkRenderPass::new(device, info)?;
+        log::info!("Creating renderpass");
+        let renderpass = unsafe { device.create_render_pass(&renderpass_create_info, None)? };
 
         Ok(Self {
-            handle: render_pass,
+            handle: renderpass,
             render_area,
             clear_colors,
             depth,
             stencil,
+            _device: device,
         })
     }
 
-    pub fn begin(
-        &self,
-        command_buffer: &mut CommandBuffer,
-        frame_buffer: &Framebuffer,
-    ) -> Result<(), GraphicsError> {
-        let color_clear_value = ClearValue::Float(self.clear_colors);
-        let depth_clear_value = ClearValue::DepthStencil((self.depth, self.stencil));
-        //let depth_clear_value = ClearValue::Depth(self.depth);
-
-        let begin_info = RenderPassBeginInfo {
-            render_area_offset: [self.render_area[0], self.render_area[1]],
-            render_area_extent: [self.render_area[2], self.render_area[3]],
-            clear_values: vec![Some(color_clear_value), Some(depth_clear_value)],
-            ..RenderPassBeginInfo::framebuffer(frame_buffer.handle())
+    pub fn begin(&self, command_buffer: &CommandBuffer, framebuffer: &Framebuffer) {
+        let clear_color_value = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: Into::<[f32; 4]>::into(self.clear_colors),
+            },
         };
+        let clear_depth_value = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: self.depth,
+                stencil: self.stencil,
+            },
+        };
+        let clear_values = [clear_color_value, clear_depth_value];
 
-        command_buffer
-            .handle_mut()?
-            .begin_render_pass(begin_info, SubpassBeginInfo::default())?;
-        command_buffer.state = CommandBufferState::InRenderPass;
+        let begin_info = vk::RenderPassBeginInfo::builder()
+            .render_pass(self.handle)
+            .render_area(self.render_area.into())
+            .clear_values(&clear_values)
+            .framebuffer(framebuffer.handle);
 
-        Ok(())
+        unsafe {
+            self._device.cmd_begin_render_pass(
+                command_buffer.handle,
+                &begin_info,
+                vk::SubpassContents::INLINE,
+            );
+        }
     }
 
-    pub fn end(&self, command_buffer: &mut CommandBuffer) -> Result<(), GraphicsError> {
-        command_buffer
-            .handle_mut()?
-            .end_render_pass(Default::default())?;
-        command_buffer.state = CommandBufferState::Recording;
-
-        Ok(())
+    pub fn end(&self, command_buffer: &CommandBuffer) {
+        unsafe {
+            self._device.cmd_end_render_pass(command_buffer.handle);
+        }
     }
 
-    pub fn handle(&self) -> Arc<vkRenderPass> {
-        self.handle.clone()
+    /// Returns a mutable reference to [`Self::render_area`].
+    pub fn render_area_mut(&mut self) -> &mut RenderArea {
+        &mut self.render_area
     }
+}
 
-    pub fn update_extent(&mut self, w: u32, h: u32) {
-        self.render_area[2] = w;
-        self.render_area[3] = h;
+impl Drop for RenderPass {
+    fn drop(&mut self) {
+        unsafe {
+            self._device.destroy_render_pass(self.handle, None);
+        }
     }
 }

@@ -1,64 +1,54 @@
-use thiserror::Error;
+use winit::dpi::PhysicalSize;
 
 pub mod renderer;
-pub mod uniform;
-mod vertex;
+pub mod vertex;
 pub mod vulkan;
 
-#[derive(Debug, Error)]
-pub enum GraphicsError {
-    /// Error that happens when loading Vulkan library.
-    #[error("Could not load Vulkan library: {0}")]
-    LibraryLoading(#[from] vulkano::LoadingError),
+#[derive(Debug, Clone, Copy)]
+pub struct Rgba(pub f32, pub f32, pub f32, pub f32);
 
-    #[error("Could not fetch window or display handle: {0}")]
-    Handle(#[from] winit::raw_window_handle::HandleError),
+impl From<Rgba> for [f32; 4] {
+    fn from(value: Rgba) -> Self {
+        [value.0, value.1, value.2, value.3]
+    }
+}
 
-    #[error("Could not create swapchain handle from window")]
-    SwapchainFromWindow(#[from] vulkano::swapchain::FromWindowError),
+#[derive(Debug, Clone, Copy)]
+pub struct RenderArea {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
 
-    #[error("Could not validate: {0}")]
-    VulkanValidation(#[from] vulkano::Validated<vulkano::VulkanError>),
+impl From<PhysicalSize<u32>> for RenderArea {
+    fn from(value: PhysicalSize<u32>) -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: value.width as f32,
+            h: value.height as f32,
+        }
+    }
+}
 
-    #[error("Vulkan runtime error: {0}")]
-    Vulkan(#[from] vulkano::VulkanError),
+impl From<RenderArea> for ash::vk::Rect2D {
+    fn from(value: RenderArea) -> Self {
+        Self {
+            offset: ash::vk::Offset2D {
+                x: value.x as _,
+                y: value.y as _,
+            },
+            extent: ash::vk::Extent2D {
+                width: value.w as _,
+                height: value.h as _,
+            },
+        }
+    }
+}
 
-    #[error("Could not find any suitable physical device")]
-    NoSuitablePhysicalDevice,
-
-    #[error("Could not create needed devices queues.")]
-    NoDeviceQueues,
-
-    #[error("Synchronization mechanism wasn't initialized due to an unknown reason.")]
-    SynchronizationNotInitialized,
-
-    #[error("Validation error: {0}")]
-    Validation(#[from] Box<vulkano::ValidationError>),
-
-    #[error("Error executing command buffer: {0}")]
-    CommandBufferExecution(#[from] vulkano::command_buffer::CommandBufferExecError),
-
-    #[error("Could not find shader entry point: {0}")]
-    WrongShaderEntryPoint(&'static str),
-
-    #[error("Could not allocate buffer: {0}")]
-    BufferAllocate(#[from] vulkano::Validated<vulkano::buffer::AllocateBufferError>),
-
-    #[error("Could not allocate image: {0}")]
-    ImageAllocate(#[from] vulkano::Validated<vulkano::image::AllocateImageError>),
-
-    #[error("Could not read or write resource from CPU: {0}")]
-    HostAccess(#[from] vulkano::sync::HostAccessError),
-
-    #[error("Device does not support any candidate depth formats")]
-    NoSupportedDepthFormat,
-
-    #[error("Cannot perform command in a command_buffer that is in a invalid state: {0}")]
-    InvalidCommandBufferUsage(&'static str),
-
-    #[error("Could not allocate memory: {0}")]
-    MemoryAllocator(#[from] vulkano::memory::allocator::MemoryAllocatorError),
-
-    #[error("Unsupported layout transition from {0:?} to {1:?}")]
-    LayoutTransition(vulkano::image::ImageLayout, vulkano::image::ImageLayout),
+impl From<(f32, f32, f32, f32)> for RenderArea {
+    fn from((x, y, w, h): (f32, f32, f32, f32)) -> Self {
+        Self { x, y, w, h }
+    }
 }
